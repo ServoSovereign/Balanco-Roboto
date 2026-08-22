@@ -2,6 +2,7 @@
 #include "I2Cdev.h"
 #include "MPU6050_6Axis_MotionApps20.h"
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <Wire.h>
 
@@ -14,7 +15,7 @@ typedef int32_t   int32;
 
 typedef TaskHandle_t  taskHandleType;
 typedef TickType_t    tickType;
-typedef QueueHandle_t queueHandleType;
+typedef SemaphoreHandle_t mutexHandleType;
 
 struct sensorData {
   float angleX;
@@ -63,7 +64,7 @@ static const uint16 driftCalibrationSamples = 100;
 // Chu kỳ task (RTOS)
 // ============================================================
 static const uint8 mpuTaskPeriod = 10; // Milliseconds
-static const uint8 pidTaskPeriod = 10; // Milliseconds
+static const float pidTaskPeriodSeconds = 0.010f;
 
 // ============================================================
 // Cấu hình động cơ / driver
@@ -78,11 +79,11 @@ static uint16 stepsPerRevolution;
 // Cấu hình PID
 // ============================================================
 static const float pidSetpoint               = 0.0f; // Calibrate here
-static const float pidDeadbandDegrees        = 0.05f;
-static const float pidKp                     = 13.0f;
-static const float pidKi                     = 0.0f;
-static const float pidKd                     = 1.5f;
-static const float pidIntegralLimit          = 100.0f;
+static const float pidDeadbandDegrees        = 0.00f;
+static const float pidKp                     = 14.0f; //14; 14; 14  
+static const float pidKi                     = 45.0f; //12; 16; 45
+static const float pidKd                     = 0.05f;
+static const float pidIntegralLimit          = 200.0f;
 static const float pidDerivativeFilterAlpha  = 0.2f;
 static const float pidOutputMinimum          = -100.0f;
 static const float pidOutputMaximum          = 100.0f;
@@ -106,10 +107,14 @@ static volatile bool motorStepOutputHigh = false;
 static const uint32 stepPinMask = (1UL << stepRPin) | (1UL << stepLPin);
 
 // ============================================================
-// RTOS: queue
+// RTOS: shared snapshots and task notifications
 // ============================================================
-queueHandleType angleQueue;
-queueHandleType motorQueue;
+static taskHandleType pidTaskHandle = NULL;
+static taskHandleType motorTaskHandle = NULL;
+static mutexHandleType sensorDataMutex = NULL;
+static mutexHandleType motorCommandMutex = NULL;
+static sensorData sharedSensorData = {0.0f};
+static motorCommand sharedMotorCommand = {0};
 
 // ============================================================
 // Function prototypes
@@ -151,9 +156,9 @@ void setup() {
   initMPU();
   initRTOS();
 
+  xTaskCreatePinnedToCore(calcPIDTask , "PID"  , 4096, NULL, 2, &pidTaskHandle, 0);
   xTaskCreatePinnedToCore(readMPUTask , "MPU"  , 4096, NULL, 3, NULL, 0);
-  xTaskCreatePinnedToCore(calcPIDTask , "PID"  , 4096, NULL, 2, NULL, 0);
-  xTaskCreatePinnedToCore(runMotorTask, "Motor", 4096, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(runMotorTask, "Motor", 4096, NULL, 1, &motorTaskHandle, 1);
 
   //  xTaskCreatePinnedToCore(function,"NAME",Size,NULL,PRIORITY,&HANDLE,CORE);
 }
@@ -218,7 +223,8 @@ bool updateMPUReadings() {
 }
 
 float readAngleXMPU() {
-  return (ypr[2] * 180.0f / PI) - xAngleDriftOffset;
+  const float angleDegrees = (ypr[2] * 180.0f / PI) - xAngleDriftOffset;
+  return roundf(angleDegrees * 10.0f) / 10.0f;
 }
 
 float readAngleYMPU() {
@@ -262,7 +268,13 @@ void readMPUTask(void *param) {
       sensorData latestSensorData;
       latestSensorData.angleX = readAngleXMPU();
       debugAngleX = latestSensorData.angleX;
-      xQueueOverwrite(angleQueue, &latestSensorData);
+
+      if (xSemaphoreTake(sensorDataMutex, portMAX_DELAY) == pdTRUE) {
+        sharedSensorData = latestSensorData;
+        xSemaphoreGive(sensorDataMutex);
+      }
+
+      xTaskNotifyGive(pidTaskHandle);
     }
 
     vTaskDelayUntil(&lastWakeTime, taskPeriod);
@@ -280,7 +292,7 @@ float calcPID(float dt, float angleX) {
     debugDTerm = 0.0f;
     return 0.0f;
   }
-  const float error = pidSetpoint - angleX;
+  const float error = roundf((pidSetpoint - angleX) * 10.0f) / 10.0f;
   debugError = error;
 
   if (fabsf(error) <= pidDeadbandDegrees) {
@@ -342,21 +354,28 @@ int32 convertToStepRate(float controllerOutput) {
 }
 
 void calcPIDTask(void *param) {
-  const tickType taskPeriod = pdMS_TO_TICKS(pidTaskPeriod);
-  tickType  taskLastActive  = xTaskGetTickCount();
-  const float dt = static_cast<float>(pidTaskPeriod) / 1000.0f;
+  const float dt = pidTaskPeriodSeconds;
   sensorData latestSensorData = {0.0f};
 
   while (true) {
-    xQueueReceive(angleQueue, &latestSensorData, 0);
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    if (xSemaphoreTake(sensorDataMutex, portMAX_DELAY) == pdTRUE) {
+      latestSensorData = sharedSensorData;
+      xSemaphoreGive(sensorDataMutex);
+    }
 
     motorCommand latestMotorCommand;
     const float controllerOutput = calcPID(dt, latestSensorData.angleX);
     latestMotorCommand.stepsPerSecond = convertToStepRate(controllerOutput);
     debugStepRate = latestMotorCommand.stepsPerSecond;
-    xQueueOverwrite(motorQueue, &latestMotorCommand);
 
-    vTaskDelayUntil(&taskLastActive, taskPeriod);
+    if (xSemaphoreTake(motorCommandMutex, portMAX_DELAY) == pdTRUE) {
+      sharedMotorCommand = latestMotorCommand;
+      xSemaphoreGive(motorCommandMutex);
+    }
+
+    xTaskNotifyGive(motorTaskHandle);
   }
 }
 
@@ -451,7 +470,12 @@ void runMotorTask(void *parameter) {
   motorCommand latestMotorCommand = {0};
 
   while (true) {
-    xQueueReceive(motorQueue, &latestMotorCommand, portMAX_DELAY);
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    if (xSemaphoreTake(motorCommandMutex, portMAX_DELAY) == pdTRUE) {
+      latestMotorCommand = sharedMotorCommand;
+      xSemaphoreGive(motorCommandMutex);
+    }
 
     const int32 stepRate = latestMotorCommand.stepsPerSecond;
 
@@ -490,7 +514,7 @@ void serialPrintPIDAngle() {
   if (!isSerialDebugOn)
     return;
 
-  Serial.printf("%.2f\n", static_cast<double>(debugAngleX));
+  Serial.printf("%.1f\n", static_cast<double>(debugAngleX));
 }
 
 void serialPrintStatus() {
@@ -498,7 +522,7 @@ void serialPrintStatus() {
     return;
 
   Serial.printf(
-    "Angle: %.2f | Error: %.2f | (P: %.2f I: %.2f D: %.2f) | Speed: %ld step/s\n",
+    "Angle: %.1f | Error: %.1f | (P: %.2f I: %.2f D: %.2f) | Speed: %ld step/s\n",
     static_cast<double>(debugAngleX),
     static_cast<double>(debugError),
     static_cast<double>(debugPTerm),
@@ -509,6 +533,6 @@ void serialPrintStatus() {
 }
 
 void initRTOS() {
-  angleQueue = xQueueCreate(1, sizeof(sensorData));
-  motorQueue = xQueueCreate(1, sizeof(motorCommand));
+  sensorDataMutex = xSemaphoreCreateMutex();
+  motorCommandMutex = xSemaphoreCreateMutex();
 }

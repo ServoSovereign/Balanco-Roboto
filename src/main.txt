@@ -3,6 +3,7 @@
 #include "MPU6050_6Axis_MotionApps20.h"
 #include <Wire.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 typedef uint8_t   uint8;
@@ -14,7 +15,7 @@ typedef int32_t   int32;
 
 typedef TaskHandle_t  taskHandleType;
 typedef TickType_t    tickType;
-typedef QueueHandle_t queueHandleType;
+typedef SemaphoreHandle_t mutexHandleType;
 
 struct sensorData{
   float angleX;
@@ -84,9 +85,12 @@ volatile float debugAngleX = 0.0f;
 volatile float debugAngleY = 0.0f;
 volatile float debugControllerOutput = 0.0f;
 volatile int32 debugStepRate = 0;
-//Taskhandles
-queueHandleType angleQueue;
-queueHandleType motorQueue;
+//Taskhandles and shared data
+static taskHandleType pidTaskHandle = NULL;
+static mutexHandleType sensorDataMutex = NULL;
+static mutexHandleType motorCommandMutex = NULL;
+static sensorData sharedSensorData = {0.0f};
+static motorCommand sharedMotorCommand = {0};
 
 enum AngleAxis : uint8 {
   angleXAxis,
@@ -144,8 +148,8 @@ void setup(){
   }
 
 
+  xTaskCreatePinnedToCore(calcPIDTask ,"PID"  ,4096,NULL,2,&pidTaskHandle,0);
   xTaskCreatePinnedToCore(readMPUTask ,"MPU"  ,4096,NULL,3,NULL,0);
-  xTaskCreatePinnedToCore(calcPIDTask ,"PID"  ,4096,NULL,2,NULL,0);
   xTaskCreatePinnedToCore(runMotorTask,"Motor",4096,NULL,1,NULL,1);
 
 //  xTaskCreatePinnedToCore(function,"NAME",Size,NULL,PRIORITY,&HANDLE,CORE);
@@ -259,7 +263,13 @@ void readMPUTask(void *param){
       latestSensorData.angleX = readAngleXMPU();
       debugAngleX = latestSensorData.angleX;
       debugAngleY = readAngleYMPU();
-      xQueueOverwrite(angleQueue, &latestSensorData);
+
+      if(xSemaphoreTake(sensorDataMutex, portMAX_DELAY) == pdTRUE){
+        sharedSensorData = latestSensorData;
+        xSemaphoreGive(sensorDataMutex);
+      }
+
+      xTaskNotifyGive(pidTaskHandle);
     }
 
     vTaskDelayUntil(&lastWakeTime, taskPeriod);
@@ -326,21 +336,26 @@ int32 convertToStepRate(float controllerOutput){
 }
 
 void calcPIDTask(void *param){
-  const tickType  taskPeriod = pdMS_TO_TICKS(pidTaskPeriod);
-  tickType  taskLastActive   = xTaskGetTickCount();
   const float dt = static_cast<float>(pidTaskPeriod)/1000.0f;
   sensorData latestSensorData = {0.0f};
   
   while(true){
-    xQueueReceive(angleQueue, &latestSensorData, 0);
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    if(xSemaphoreTake(sensorDataMutex, portMAX_DELAY) == pdTRUE){
+      latestSensorData = sharedSensorData;
+      xSemaphoreGive(sensorDataMutex);
+    }
 
     motorCommand latestMotorCommand;
     debugControllerOutput = calcPID(dt, latestSensorData.angleX);
     latestMotorCommand.stepsPerSecond = convertToStepRate(debugControllerOutput);
     debugStepRate = latestMotorCommand.stepsPerSecond;
-    xQueueOverwrite(motorQueue, &latestMotorCommand);
 
-    vTaskDelayUntil(&taskLastActive, taskPeriod);
+    if(xSemaphoreTake(motorCommandMutex, portMAX_DELAY) == pdTRUE){
+      sharedMotorCommand = latestMotorCommand;
+      xSemaphoreGive(motorCommandMutex);
+    }
   }
 }
 
@@ -428,7 +443,10 @@ void runMotorTask(void * parameter){
   uint32 nextPulseTime = micros();
 
   while(true){
-    xQueueReceive(motorQueue, &latestMotorCommand, 0);
+    if(xSemaphoreTake(motorCommandMutex, portMAX_DELAY) == pdTRUE){
+      latestMotorCommand = sharedMotorCommand;
+      xSemaphoreGive(motorCommandMutex);
+    }
 
     const int32 stepRate = latestMotorCommand.stepsPerSecond;
 
@@ -497,6 +515,6 @@ void serialPrintStatus(){
 }
 
 void initRTOS(){
-  angleQueue = xQueueCreate(1, sizeof(sensorData));
-  motorQueue = xQueueCreate(1, sizeof(motorCommand));
+  sensorDataMutex = xSemaphoreCreateMutex();
+  motorCommandMutex = xSemaphoreCreateMutex();
 }
