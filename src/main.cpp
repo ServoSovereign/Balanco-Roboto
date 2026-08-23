@@ -71,6 +71,8 @@ static const float pidTaskPeriodSeconds = 0.010f;
 // ============================================================
 static const uint8  microSteppingMode = 8;
 static const uint16 maximumStepRate   = 4000; // Steps per second
+static const int32  minimumEffectiveStepRate = 60; // Steps per second
+static const float  minimumMotorOutput = 0.75f;
 static const uint32 baudRate          = 115200;
 
 static uint16 stepsPerRevolution;
@@ -80,16 +82,16 @@ static uint16 stepsPerRevolution;
 // ============================================================
 static const float pidSetpoint               = 0.0f; // Calibrate here
 static const float pidDeadbandDegrees        = 0.00f;
-static const float pidKp                     = 14.0f; //14; 14; 14  
-static const float pidKi                     = 45.0f; //12; 16; 45
-static const float pidKd                     = 0.05f;
-static const float pidIntegralLimit          = 200.0f;
-static const float pidDerivativeFilterAlpha  = 0.2f;
+static const float pidKp                     = 10.0f; //14; 14; 14; 10       8
+static const float pidKi                     = 20.0f; //12; 16; 45; 10       0
+static const float pidKd                     = 0.12f;  //              0.1  0.25
+static const float pidIntegralLimit          = 300.0f;
+static const float pidDerivativeFilterAlpha  = 0.3f;              //0.15    0.15
 static const float pidOutputMinimum          = -100.0f;
 static const float pidOutputMaximum          = 100.0f;
 
 static float pidIntegral            = 0.0f;
-static float pidPreviousError       = 0.0f;
+static float pidPreviousDerivativeError = 0.0f;
 static float pidFilteredDerivative  = 0.0f;
 
 // ============================================================
@@ -224,7 +226,7 @@ bool updateMPUReadings() {
 
 float readAngleXMPU() {
   const float angleDegrees = (ypr[2] * 180.0f / PI) - xAngleDriftOffset;
-  return roundf(angleDegrees * 10.0f) / 10.0f;
+  return angleDegrees;
 }
 
 float readAngleYMPU() {
@@ -292,27 +294,31 @@ float calcPID(float dt, float angleX) {
     debugDTerm = 0.0f;
     return 0.0f;
   }
-  const float error = roundf((pidSetpoint - angleX) * 10.0f) / 10.0f;
-  debugError = error;
+  const float proportionalIntegralError =
+    roundf((pidSetpoint - angleX) * 10.0f) / 10.0f;
+  const float derivativeError =
+    roundf((pidSetpoint - angleX) * 100.0f) / 100.0f;
+  debugError = proportionalIntegralError;
 
-  if (fabsf(error) <= pidDeadbandDegrees) {
+  const bool proportionalIntegralInsideDeadband =
+    fabsf(proportionalIntegralError) <= pidDeadbandDegrees;
+
+  if (proportionalIntegralInsideDeadband) {
     pidIntegral = 0.0f;
-    pidPreviousError = error;
-    pidFilteredDerivative = 0.0f;
-    debugPTerm = 0.0f;
-    debugITerm = 0.0f;
-    debugDTerm = 0.0f;
-    return 0.0f;
   }
 
-  const float rawDerivative = (error - pidPreviousError) / dt;
+  const float rawDerivative =
+    (derivativeError - pidPreviousDerivativeError) / dt;
 
   pidFilteredDerivative += pidDerivativeFilterAlpha *
     (rawDerivative - pidFilteredDerivative);
 
-  const float proposedIntegral = pidIntegral + (error * dt);
+  const float proposedIntegral =
+    proportionalIntegralInsideDeadband
+      ? 0.0f
+      : pidIntegral + (proportionalIntegralError * dt);
   const float unsaturatedOutput =
-    (pidKp * error) +
+    (pidKp * proportionalIntegralError) +
     (pidKi * proposedIntegral) +
     (pidKd * pidFilteredDerivative);
 
@@ -321,15 +327,17 @@ float calcPID(float dt, float angleX) {
   const bool outputSaturatedLow =
     unsaturatedOutput < pidOutputMinimum;
   const bool errorWouldIncreaseSaturation =
-    (outputSaturatedHigh && error > 0.0f) ||
-    (outputSaturatedLow && error < 0.0f);
+    (outputSaturatedHigh && proportionalIntegralError > 0.0f) ||
+    (outputSaturatedLow && proportionalIntegralError < 0.0f);
 
   if (!errorWouldIncreaseSaturation)
     pidIntegral = constrain(proposedIntegral, -pidIntegralLimit, pidIntegralLimit);
 
-  pidPreviousError = error;
+  pidPreviousDerivativeError = derivativeError;
 
-  debugPTerm = pidKp * error;
+  debugPTerm = proportionalIntegralInsideDeadband
+    ? 0.0f
+    : pidKp * proportionalIntegralError;
   debugITerm = pidKi * pidIntegral;
   debugDTerm = pidKd * pidFilteredDerivative;
 
@@ -347,10 +355,19 @@ int32 convertToStepRate(float controllerOutput) {
     pidOutputMaximum
   );
 
+  if (fabsf(limitedOutput) < minimumMotorOutput)
+    return 0;
+
   const float stepRate =
     (limitedOutput / pidOutputMaximum) * maximumStepRate;
 
-  return static_cast<int32>(lroundf(stepRate));
+  const int32 roundedStepRate = static_cast<int32>(lroundf(stepRate));
+  if (abs(roundedStepRate) < minimumEffectiveStepRate)
+    return roundedStepRate > 0
+      ? minimumEffectiveStepRate
+      : -minimumEffectiveStepRate;
+
+  return roundedStepRate;
 }
 
 void calcPIDTask(void *param) {
@@ -522,7 +539,7 @@ void serialPrintStatus() {
     return;
 
   Serial.printf(
-    "Angle: %.1f | Error: %.1f | (P: %.2f I: %.2f D: %.2f) | Speed: %ld step/s\n",
+    "Angle: %+7.2f | Error: %+7.2f | (P: %+7.2f I: %+7.2f D: %+7.2f) | Speed: %+7ld step/s\n",
     static_cast<double>(debugAngleX),
     static_cast<double>(debugError),
     static_cast<double>(debugPTerm),
