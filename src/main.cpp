@@ -27,20 +27,20 @@ struct motorCommand {
 static const bool isMPUTestOn       = false;
 static const bool isMotorMaxSpeedOn = false;
 static const bool isSerialDebugOn   = true;
-static const uint8 sdaPin = 21;
-static const uint8 sclPin = 22;
-static const uint8 enablePin = 13;
-static const uint8 stepRPin  = 19;
-static const uint8 dirRPin   = 18;
-static const uint8 stepLPin  = 27;
-static const uint8 dirLPin   = 14;
-static const uint8 buzzerPin = 32;
-static const uint8 ms1RPin = 17;
-static const uint8 ms2RPin = 16;
-static const uint8 ms3RPin = 4;
-static const uint8 ms1LPin = 33;
-static const uint8 ms2LPin = 25;
-static const uint8 ms3LPin = 26;
+static const uint8 sdaPin           = 21;
+static const uint8 sclPin           = 22;
+static const uint8 enablePin        = 13;
+static const uint8 stepRPin         = 19;
+static const uint8 dirRPin          = 18;
+static const uint8 stepLPin         = 27;
+static const uint8 dirLPin          = 14;
+static const uint8 buzzerPin        = 32;
+static const uint8 ms1RPin          = 17;
+static const uint8 ms2RPin          = 16;
+static const uint8 ms3RPin          = 4;
+static const uint8 ms1LPin          = 33;
+static const uint8 ms2LPin          = 25;
+static const uint8 ms3LPin          = 26;
 
 // ============================================================
 // MPU / DMP (i2cdevlib)
@@ -64,7 +64,9 @@ static const uint16 driftCalibrationSamples = 100;
 // Chu kỳ task (RTOS)
 // ============================================================
 static const uint8 mpuTaskPeriod = 10; // Milliseconds
+static const uint8 pidTaskPeriod = 10; // Milliseconds
 static const float pidTaskPeriodSeconds = 0.010f;
+static const uint8 debugTaskPeriod = 30; // Milliseconds
 
 // ============================================================
 // Cấu hình động cơ / driver
@@ -83,7 +85,7 @@ static uint16 stepsPerRevolution;
 static const float pidSetpoint               = 0.0f; // Calibrate here
 static const float pidDeadbandDegrees        = 0.00f;
 static const float pidKp                     = 10.0f; //14; 14; 14; 10       8
-static const float pidKi                     = 20.0f; //12; 16; 45; 10       0
+static const float pidKi                     = 10.0f; //12; 16; 45; 10       0
 static const float pidKd                     = 0.12f;  //              0.1  0.25
 static const float pidIntegralLimit          = 300.0f;
 static const float pidDerivativeFilterAlpha  = 0.3f;              //0.15    0.15
@@ -149,6 +151,7 @@ void initRTOS();
 void serialPrint(const char* MESSAGE);
 void serialPrintPIDAngle();
 void serialPrintStatus();
+void debugTask(void *param);
 
 // ============================================================
 // setup / loop
@@ -161,18 +164,13 @@ void setup() {
   xTaskCreatePinnedToCore(calcPIDTask , "PID"  , 4096, NULL, 2, &pidTaskHandle, 0);
   xTaskCreatePinnedToCore(readMPUTask , "MPU"  , 4096, NULL, 3, NULL, 0);
   xTaskCreatePinnedToCore(runMotorTask, "Motor", 4096, NULL, 1, &motorTaskHandle, 1);
+  xTaskCreatePinnedToCore(debugTask   , "Debug", 4096, NULL, 1, NULL, 0);
 
   //  xTaskCreatePinnedToCore(function,"NAME",Size,NULL,PRIORITY,&HANDLE,CORE);
 }
 
 void loop() {
-  static unsigned long lastSerialPrintTime = 0;
-  const unsigned long currentTime = millis();
-
-  if (currentTime - lastSerialPrintTime >= 100) {
-    lastSerialPrintTime = currentTime;
-    serialPrintStatus();
-  }
+  vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
 // ============================================================
@@ -276,7 +274,6 @@ void readMPUTask(void *param) {
         xSemaphoreGive(sensorDataMutex);
       }
 
-      xTaskNotifyGive(pidTaskHandle);
     }
 
     vTaskDelayUntil(&lastWakeTime, taskPeriod);
@@ -372,11 +369,11 @@ int32 convertToStepRate(float controllerOutput) {
 
 void calcPIDTask(void *param) {
   const float dt = pidTaskPeriodSeconds;
+  const tickType taskPeriod = pdMS_TO_TICKS(pidTaskPeriod);
+  tickType lastWakeTime = xTaskGetTickCount();
   sensorData latestSensorData = {0.0f};
 
   while (true) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
     if (xSemaphoreTake(sensorDataMutex, portMAX_DELAY) == pdTRUE) {
       latestSensorData = sharedSensorData;
       xSemaphoreGive(sensorDataMutex);
@@ -393,6 +390,7 @@ void calcPIDTask(void *param) {
     }
 
     xTaskNotifyGive(motorTaskHandle);
+    vTaskDelayUntil(&lastWakeTime, taskPeriod);
   }
 }
 
@@ -547,6 +545,16 @@ void serialPrintStatus() {
     static_cast<double>(debugDTerm),
     static_cast<long>(debugStepRate)
   );
+}
+
+void debugTask(void *param) {
+  const tickType taskPeriod = pdMS_TO_TICKS(debugTaskPeriod);
+  tickType lastWakeTime = xTaskGetTickCount();
+
+  while (true) {
+    serialPrintStatus();
+    vTaskDelayUntil(&lastWakeTime, taskPeriod);
+  }
 }
 
 void initRTOS() {
