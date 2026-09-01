@@ -24,9 +24,9 @@ struct motorCommand {
   int32 stepsPerSecond;
 };
 
-static const bool isMPUTestOn       = false;
-static const bool isMotorMaxSpeedOn = false;
-static const bool isSerialDebugOn   = true;
+static const bool isMPUTestOn          = false;
+static const bool isMotorMaxSpeedOn    = true;
+static const bool isSerialDebugOn      = true;
 static const uint8 sdaPin = 21;
 static const uint8 sclPin = 22;
 static const uint8 enablePin = 13;
@@ -70,7 +70,7 @@ static const float pidTaskPeriodSeconds = 0.010f;
 // Cấu hình động cơ / driver
 // ============================================================
 static const uint8  microSteppingMode = 8;
-static const uint16 maximumStepRate   = 4000; // Steps per second
+static const uint16 maximumStepRate   = 2500; // Steps per second
 static const int32  minimumEffectiveStepRate = 60; // Steps per second
 static const float  minimumMotorOutput = 0.75f;
 static const uint32 baudRate          = 115200;
@@ -155,6 +155,21 @@ void serialPrintStatus();
 // ============================================================
 void setup() {
   initDriver();
+
+  if (isMotorMaxSpeedOn) {
+    const int16 minDelay = 1000;
+    digitalWrite(dirRPin, HIGH);
+    digitalWrite(dirLPin, LOW);
+    while (true) {
+      digitalWrite(stepRPin, HIGH);
+      digitalWrite(stepLPin, HIGH);
+      delayMicroseconds(minDelay);
+      digitalWrite(stepRPin, LOW);
+      digitalWrite(stepLPin, LOW);
+      delayMicroseconds(minDelay);
+      Serial.println("pulse complete");
+    }
+  }
   initMPU();
   initRTOS();
 
@@ -166,6 +181,10 @@ void setup() {
 }
 
 void loop() {
+  if (isMotorMaxSpeedOn) {
+    return;
+  }
+
   static unsigned long lastSerialPrintTime = 0;
   const unsigned long currentTime = millis();
 
