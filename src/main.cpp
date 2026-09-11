@@ -27,25 +27,24 @@ static const bool isSerialDebugOn      = true;
 
 static const uint8 sdaPin     = 21;
 static const uint8 sclPin     = 22;
-static const uint8 enablePin  = 13;
-static const uint8 stepRPin   = 19;
-static const uint8 dirRPin    = 18;
-static const uint8 stepLPin   = 27;
-static const uint8 dirLPin    = 14;
-static const uint8 buzzerPin  = 32;
-static const uint8 ms1RPin    = 17;
-static const uint8 ms2RPin    = 16;
-static const uint8 ms3RPin    = 4;
-static const uint8 ms1LPin    = 33;
-static const uint8 ms2LPin    = 25;
-static const uint8 ms3LPin    = 26;
+static const uint8 stepRPin   = 26;
+static const uint8 dirRPin    = 25;
+static const uint8 stepLPin   = 33;
+static const uint8 dirLPin    = 32;
+static const uint8 ms1RPin    = 2;
+static const uint8 ms2RPin    = 4;
+static const uint8 ms3RPin    = 16;
+static const uint8 ms1LPin    = 17;
+static const uint8 ms2LPin    = 18;
+static const uint8 ms3LPin    = 19;
 
-static const uint8  microSteppingMode = 8;
-static const uint8  minTimerFrequency = 10;
-static const uint16 maxTimerFrequency = 2000;
+static const uint8  microSteppingMode = 4;
+static const uint8  minTimerFrequency = 50;
+static const uint16 maxTimerFrequency = 5000;
 static const uint16 maxTimerDelayUs   = 50000;
 static const uint32 baudRate          = 115200;
-static const uint32 stepPinMask       = (1UL << stepRPin) | (1UL << stepLPin);
+static const uint32 stepRPinMask      = (1UL << stepRPin);
+static const uint32 stepLPinMask      = (1UL << (stepLPin - 32));
 
 static hwTimerType* motorTimer = nullptr;
 static volatile bool motorStepOutputHigh = false;
@@ -76,38 +75,26 @@ void setup(){
 
   if(isMotorMaxSpeedOn){
     setDriverForward();
-    setTimerDelayUs(minTimerDelayUs);
-    return;
+    uint16_t stepDelay[] = {1000, 800, 600, 400, 200};
+    for (uint8_t i = 0; i < 5; i++) {
+      setTimerDelayUs(stepDelay[i]);
+      delayMicroseconds(400);     
+    }
+  return;
   }
 }
 
 void loop(){
-  static uint32 lastMillis = 0;
-  static uint32 lastCount = 0;
 
-  if (millis() - lastMillis >= 1000) {
-    uint32 currentCount = stepCounter;
-    uint32 stepsThisSecond = currentCount - lastCount;
-
-    Serial.print("Steps/sec thực tế: ");
-    Serial.print(stepsThisSecond);
-    Serial.print("  |  Lý thuyết: ");
-    Serial.println(1000000.0 / (2.0 * minTimerDelayUs));
-
-    lastCount = currentCount;
-    lastMillis = millis();
-  }
 }
 
 void initDriver(){
   Serial.begin(baudRate);
 
-  pinMode(enablePin, OUTPUT);
   pinMode(stepRPin,  OUTPUT);
   pinMode(dirRPin,   OUTPUT);
   pinMode(stepLPin,  OUTPUT);
   pinMode(dirLPin,   OUTPUT);
-  pinMode(buzzerPin, OUTPUT);
 
   pinMode(ms1RPin, OUTPUT);
   pinMode(ms2RPin, OUTPUT);
@@ -116,8 +103,7 @@ void initDriver(){
   pinMode(ms2LPin, OUTPUT);
   pinMode(ms3LPin, OUTPUT);
 
-  digitalWrite(buzzerPin, LOW);
-  digitalWrite(enablePin, LOW);
+  setDriverForward();
 
   calcMicroStepsMode();
 
@@ -135,12 +121,12 @@ void calcMicroStepsMode(){
       setMicrostepBoth(HIGH, LOW, LOW);
       break;
     case 4:
-      minTimerDelayUs = 500;
+      minTimerDelayUs = 200;
       stepsPerRevolution = 800;
       setMicrostepBoth(LOW, HIGH, LOW);
       break;
     case 8:
-      minTimerDelayUs = 200;
+      minTimerDelayUs = 100;
       stepsPerRevolution = 1600;
       setMicrostepBoth(HIGH, HIGH, LOW);
       break;
@@ -179,7 +165,7 @@ void serialPrint(const char* MESSAGE){
 }
 
 void initHardwareTimer(){
-  motorTimer = timerBegin(1000000);              // 1MHz => mỗi tick = 1us
+  motorTimer = timerBegin(1000000); //Hz
   timerAttachInterrupt(motorTimer, &runTimer);
 }
 
@@ -210,16 +196,21 @@ uint16 getTimerDelayUs(float frequency){
 
 void setTimerDelayUs(uint16 delayUs){
   motorStepOutputHigh = false;
-  GPIO.out_w1tc = stepPinMask;
+  GPIO.out_w1tc  = stepRPinMask;
+  GPIO.out1_w1tc.val = stepLPinMask;
   timerAlarm(motorTimer, delayUs, true, 0);
   return;
 }
 
 void IRAM_ATTR runTimer(){
   if(motorStepOutputHigh)
-    GPIO.out_w1tc = stepPinMask; // Set LOW
+  {
+    GPIO.out_w1tc       = stepRPinMask; // Set right step pin LOW (GPIO26)
+    GPIO.out1_w1tc.val  = stepLPinMask; // Set left step pin LOW (GPIO33)
+  }
   else{
-    GPIO.out_w1ts = stepPinMask; // Set HIGH
+    GPIO.out_w1ts       = stepRPinMask; // Set right step pin HIGH (GPIO26)
+    GPIO.out1_w1ts.val  = stepLPinMask; // Set left step pin HIGH (GPIO33)
     stepCounter++;   
   }
   motorStepOutputHigh = !motorStepOutputHigh;
