@@ -1,0 +1,153 @@
+/*
+ * ============================================================
+ *  MPU6050 Offset Calibration - Self-Balancing Robot (ESP32)
+ * ------------------------------------------------------------
+ *  Chay sketch nay MOT LAN cho con MPU6050 MOI.
+ *  Chep offset in ra Serial vao firmware chinh sau khi xong.
+ *
+ *  YEU CAU:
+ *    - Board dat PHANG, mat chip huong LEN TREN, dung yen tuyet doi
+ *    - Ngat VMOT (nguon dong luc stepper) de tranh rung + nhieu
+ *    - Doi ~5 phut sau khi cap nguon neu muon on dinh nhiet
+ *
+ *  Library: i2cdevlib (jrowberg) - I2Cdev + MPU6050
+ * ============================================================
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include "I2Cdev.h"
+#include "MPU6050.h"
+
+// ---------------- Pin map ----------------
+static const uint8_t sclPin   = 22;
+static const uint8_t sdaPin   = 21;
+static const uint8_t stepRPin = 26;
+static const uint8_t dirRPin  = 25;
+static const uint8_t stepLPin = 33;
+static const uint8_t dirLPin  = 32;
+static const uint8_t ms1RPin  = 2;
+static const uint8_t ms2RPin  = 4;
+static const uint8_t ms3RPin  = 16;
+static const uint8_t ms1LPin  = 17;
+static const uint8_t ms2LPin  = 18;
+static const uint8_t ms3LPin  = 19;
+
+// ---------------- Calib config ----------------
+static const uint8_t  CALIB_LOOPS   = 6;      // tang len 10 neu muon ky hon
+static const uint16_t SETTLE_SEC    = 8;      // thoi gian dem nguoc truoc khi calib
+static const uint32_t I2C_CLOCK_HZ  = 400000;
+
+// Accel full-scale mac dinh = +/-2g  ->  1g = 16384 LSB
+static const int16_t ACCEL_1G_LSB = 16384;
+
+MPU6050 mpu;
+
+// ============================================================
+//  Dua toan bo chan stepper ve trang thai tinh
+// ============================================================
+void idleMotors() {
+  const uint8_t outPins[] = {
+    stepRPin, dirRPin, stepLPin, dirLPin,
+    ms1RPin,  ms2RPin, ms3RPin,
+    ms1LPin,  ms2LPin, ms3LPin
+  };
+
+  for (uint8_t i = 0; i < sizeof(outPins); i++) {
+    pinMode(outPins[i], OUTPUT);
+    digitalWrite(outPins[i], LOW);   // khong co xung STEP -> motor khong quay
+  }
+}
+
+// ============================================================
+//  Xoa offset cu -> calib phai bat dau tu 0
+// ============================================================
+void clearOffsets() {
+  mpu.setXAccelOffset(0);
+  mpu.setYAccelOffset(0);
+  mpu.setZAccelOffset(0);
+  mpu.setXGyroOffset(0);
+  mpu.setYGyroOffset(0);
+  mpu.setZGyroOffset(0);
+}
+
+// ============================================================
+//  In offset dang dung ra dang copy-paste duoc
+// ============================================================
+void dumpOffsetsAsCode() {
+  Serial.println();
+  Serial.println(F("=========================================="));
+  Serial.println(F(" CHEP DOAN NAY VAO firmware chinh (setup):"));
+  Serial.println(F("=========================================="));
+  Serial.printf("mpu.setXAccelOffset(%d);\n", mpu.getXAccelOffset());
+  Serial.printf("mpu.setYAccelOffset(%d);\n", mpu.getYAccelOffset());
+  Serial.printf("mpu.setZAccelOffset(%d);\n", mpu.getZAccelOffset());
+  Serial.printf("mpu.setXGyroOffset(%d);\n",  mpu.getXGyroOffset());
+  Serial.printf("mpu.setYGyroOffset(%d);\n",  mpu.getYGyroOffset());
+  Serial.printf("mpu.setZGyroOffset(%d);\n",  mpu.getZGyroOffset());
+  Serial.println(F("=========================================="));
+  Serial.println();
+}
+
+// ============================================================
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  idleMotors();
+
+  Wire.begin(sdaPin, sclPin);
+  Wire.setClock(I2C_CLOCK_HZ);
+
+  Serial.println(F("\n\n=== MPU6050 OFFSET CALIBRATION ==="));
+
+  mpu.initialize();
+
+  if (!mpu.testConnection()) {
+    Serial.println(F("[LOI] Khong ket noi duoc MPU6050."));
+    Serial.println(F("      Kiem tra: SDA/SCL, chan AD0, dien ap VCC, pull-up I2C."));
+    while (true) { delay(1000); }
+  }
+  Serial.println(F("[OK] MPU6050 da ket noi."));
+
+  clearOffsets();
+  Serial.println(F("[OK] Da xoa offset cu."));
+
+  Serial.println();
+  Serial.println(F(">>> DAT BOARD PHANG - MAT CHIP HUONG LEN - DUNG YEN <<<"));
+  for (int16_t s = SETTLE_SEC; s > 0; s--) {
+    Serial.printf("    Bat dau sau %d giay...\n", s);
+    delay(1000);
+  }
+
+  Serial.println();
+  Serial.println(F("Dang calib ACCEL... (khong duoc cham vao robot)"));
+  mpu.CalibrateAccel(CALIB_LOOPS);
+
+  Serial.println(F("Dang calib GYRO...  (khong duoc cham vao robot)"));
+  mpu.CalibrateGyro(CALIB_LOOPS);
+
+  Serial.println();
+  Serial.println(F("--- Offset thu vien tu in ra ---"));
+  mpu.PrintActiveOffsets();
+
+  dumpOffsetsAsCode();
+
+  Serial.println(F("--- KIEM TRA: gia tri raw sau khi calib ---"));
+  Serial.printf("Mong doi:  ax~0  ay~0  az~%d  |  gx~0  gy~0  gz~0\n\n",
+                ACCEL_1G_LSB);
+  delay(2000);
+}
+
+// ============================================================
+//  Doc lien tuc de xac nhan calib dat yeu cau
+// ============================================================
+void loop() {
+  int16_t ax, ay, az, gx, gy, gz;
+  mpu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+
+  Serial.printf("ax:%6d  ay:%6d  az:%6d   |   gx:%5d  gy:%5d  gz:%5d\n",
+                ax, ay, az, gx, gy, gz);
+
+  delay(200);
+}

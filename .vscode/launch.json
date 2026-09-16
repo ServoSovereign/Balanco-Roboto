@@ -12,11 +12,11 @@
             "type": "platformio-debug",
             "request": "launch",
             "name": "PIO Debug",
-            "executable": "D:/4. TEMP/HERE/Balanco-Roboto/.pio/build/esp32doit-devkit-v1/firmware.elf",
+            "executable": "D:/4. TEMP/1. XECANBANG/Self-written/Balanco-Roboto/.pio/build/esp32doit-devkit-v1/firmware.elf",
             "projectEnvName": "esp32doit-devkit-v1",
             "toolchainBinDir": "C:/Users/tgldt/.platformio/packages/toolchain-xtensa-esp-elf/bin",
             "internalConsoleOptions": "openOnSessionStart",
-            "svdPath": "C:/Users/tgldt/.platformio/platforms/espressif32/misc/svd/esp32.svd",
+            "svdPath": "C:/Users/tgldt/.platformio/platforms/espressif32@src-88f34194123b4b05ff6ef6b8e68c7f60/misc/svd/esp32.svd",
             "preLaunchTask": {
                 "type": "PlatformIO",
                 "task": "Pre-Debug"
@@ -26,21 +26,21 @@
             "type": "platformio-debug",
             "request": "launch",
             "name": "PIO Debug (skip Pre-Debug)",
-            "executable": "D:/4. TEMP/HERE/Balanco-Roboto/.pio/build/esp32doit-devkit-v1/firmware.elf",
+            "executable": "D:/4. TEMP/1. XECANBANG/Self-written/Balanco-Roboto/.pio/build/esp32doit-devkit-v1/firmware.elf",
             "projectEnvName": "esp32doit-devkit-v1",
             "toolchainBinDir": "C:/Users/tgldt/.platformio/packages/toolchain-xtensa-esp-elf/bin",
             "internalConsoleOptions": "openOnSessionStart",
-            "svdPath": "C:/Users/tgldt/.platformio/platforms/espressif32/misc/svd/esp32.svd"
+            "svdPath": "C:/Users/tgldt/.platformio/platforms/espressif32@src-88f34194123b4b05ff6ef6b8e68c7f60/misc/svd/esp32.svd"
         },
         {
             "type": "platformio-debug",
             "request": "launch",
             "name": "PIO Debug (without uploading)",
-            "executable": "D:/4. TEMP/HERE/Balanco-Roboto/.pio/build/esp32doit-devkit-v1/firmware.elf",
+            "executable": "D:/4. TEMP/1. XECANBANG/Self-written/Balanco-Roboto/.pio/build/esp32doit-devkit-v1/firmware.elf",
             "projectEnvName": "esp32doit-devkit-v1",
             "toolchainBinDir": "C:/Users/tgldt/.platformio/packages/toolchain-xtensa-esp-elf/bin",
             "internalConsoleOptions": "openOnSessionStart",
-            "svdPath": "C:/Users/tgldt/.platformio/platforms/espressif32/misc/svd/esp32.svd",
+            "svdPath": "C:/Users/tgldt/.platformio/platforms/espressif32@src-88f34194123b4b05ff6ef6b8e68c7f60/misc/svd/esp32.svd",
             "loadMode": "manual"
         }
     ]

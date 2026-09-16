@@ -1,0 +1,958 @@
+//http://192.168.0.107
+//http://192.168.1.18
+//http://192.168.110.137  Kieu Oanh 1
+#include <Arduino.h>
+#include "I2Cdev.h"
+#include "MPU6050_6Axis_MotionApps20.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WebServer.h>
+
+typedef uint8_t   uint8;
+typedef uint16_t  uint16;
+typedef uint32_t  uint32;
+typedef int8_t    int8;
+typedef int16_t   int16;
+typedef int32_t   int32;
+
+typedef TickType_t    tickType;
+typedef SemaphoreHandle_t mutexHandleType;
+
+struct sensorData {
+  float angleX;
+};
+struct motorCommand {
+  int32 stepsPerSecond;
+};
+
+static const bool isMotorMaxSpeedOn    = false;
+static const bool isSerialDebugOn      = true;
+static const uint8 sdaPin = 21;
+static const uint8 sclPin = 22;
+
+static const uint8 dirLPin   = 32;
+static const uint8 stepLPin  = 33;
+static const uint8 dirRPin   = 25;
+static const uint8 stepRPin  = 26;
+
+static const uint8 ms1RPin = 2;
+static const uint8 ms2RPin = 4;
+static const uint8 ms3RPin = 16;
+static const uint8 ms1LPin = 17;
+static const uint8 ms2LPin = 18;
+static const uint8 ms3LPin = 19;
+
+// ============================================================
+// MPU / DMP (i2cdevlib)
+// ============================================================
+static MPU6050     mpu;
+static bool        dmpReady = false;
+static uint8       devStatus;
+static uint8       fifoBuffer[64];
+static Quaternion  q;
+static VectorFloat gravity;
+static float       ypr[3]; // [0]=yaw [1]=pitch [2]=roll, radian
+
+// ============================================================
+// Chu kỳ task (RTOS)
+// ============================================================
+static const uint8 taskPeriodMilliseconds = 10;
+static const float pidTaskPeriodSeconds = 0.010f;
+
+// ============================================================
+// Cấu hình động cơ / driver
+// ============================================================
+static const uint8  microSteppingMode = 8;
+static const uint16 maximumStepRate   = 5000; // Steps per second
+static const int32  minimumEffectiveStepRate = 50; // Steps per second
+static const float  minimumMotorOutput = 1.0f;
+static const uint32 baudRate          = 115200;
+static float currentStepRate          = 0.0f;
+static const float motorMaxAccel      = 100000.0f; // Steps per second^2 //30000
+
+static uint16 stepsPerRevolution;
+
+// ============================================================
+// Cấu hình PID
+// Kp/Ki/Kd are volatile (not const) so the WebTuner can update
+// them live at runtime. They are only ever written from the
+// WebTuner's HTTP handlers and read from calcPID(), both single
+// floats, so plain volatile is enough here (same pattern already
+// used below for the debug telemetry variables) — no mutex needed.
+// ============================================================
+static const float pidSetpoint               = 0.0f; // Calibrate here
+static const float pidDeadbandDegrees        = 0.2f;
+static volatile float pidKp                  = 8.0f; //14; 14; 14; 10       8
+static volatile float pidKi                  = 15.0f; //12; 16; 45; 10       0
+static volatile float pidKd                  = 0.3f;  //              0.1  0.25
+static const float pidIntegralLimit          = 300.0f;
+static const float pidDerivativeFilterAlpha  = 0.3f;              //0.15    0.15
+static const float pidOutputMinimum          = -100.0f;
+static const float pidOutputMaximum          = 100.0f;
+
+static float pidIntegral            = 0.0f;
+static float pidPreviousDerivativeError = 0.0f;
+static float pidFilteredDerivative  = 0.0f;
+static bool  pidInDeadband           = true;
+
+// ============================================================
+// Cấu hình WiFi / WebTuner
+// ============================================================
+static const char* wifiSsid     = "Kieu Oanh 1";
+static const char* wifiPassword = "999999999";
+
+static WebServer webTunerServer(80);
+
+// Set by the /resetMpu handler, consumed inside readMPUTask so the
+// recalibration always runs from the same task that already owns
+// the I2C/DMP access — avoids two tasks touching the MPU at once.
+static volatile bool mpuResetRequested = false;
+
+// ============================================================
+// Biến debug / telemetry (đọc qua Serial)
+// ============================================================
+volatile float debugAngleX           = 0.0f;
+volatile float debugRawPitch          = 0.0f;
+volatile float debugError             = 0.0f;
+volatile float debugPTerm             = 0.0f;
+volatile float debugITerm             = 0.0f;
+volatile float debugDTerm             = 0.0f;
+volatile int32 debugStepRate          = 0;
+volatile uint32 debugHalfPeriodUs     = 0;
+volatile float debugRPM               = 0.0f;
+
+static hw_timer_t* motorTimer = nullptr;
+static volatile bool motorStepOutputHigh = false;
+static const uint32 stepPinMaskLow =
+  ((stepRPin < 32) ? (1UL << stepRPin) : 0) |
+  ((stepLPin < 32) ? (1UL << stepLPin) : 0);
+static const uint32 stepPinMaskHigh =
+  ((stepRPin >= 32) ? (1UL << (stepRPin - 32)) : 0) |
+  ((stepLPin >= 32) ? (1UL << (stepLPin - 32)) : 0);
+
+// ============================================================
+// RTOS: shared snapshots
+// ============================================================
+static mutexHandleType sensorDataMutex = NULL;
+static mutexHandleType motorCommandMutex = NULL;
+static sensorData sharedSensorData = {0.0f};
+static motorCommand sharedMotorCommand = {0};
+
+TaskHandle_t pidTaskHandle = NULL;
+
+// ============================================================
+// Function prototypes
+// ============================================================
+// MPU functions
+void  initMPU();
+bool  updateMPUReadings();
+float readAngleXMPU();
+void  readMPUTask(void *param);
+
+// PID functions
+float calcPID(float dt, float angleX);
+int32 convertToStepRate(float controllerOutput);
+void  calcPIDTask(void *param);
+
+// Motor functions
+void initDriver();
+void setMicrostepBoth(bool ms1, bool ms2, bool ms3);
+void setDriverForward();
+void setDriverBackward();
+void calcStepsMicrosteppingMode();
+void IRAM_ATTR onMotorTimer();
+void runMotorTask(void *param);
+
+// RTOS / Serial functions
+void initRTOS();
+void serialPrint(const char* MESSAGE);
+void serialPrintStatus();
+
+// WebTuner (WiFi) functions
+void connectWiFi();
+void setupWebTuner();
+void handleGetPid();
+void handleSetPid();
+void handleResetMpu();
+void handleRoot();
+
+// ============================================================
+// setup / loop
+// ============================================================
+void setup() {
+  initDriver();
+
+  if (isMotorMaxSpeedOn) {
+    const int16 minDelay = 1000;
+    digitalWrite(dirRPin, HIGH);
+    digitalWrite(dirLPin, LOW);
+    while (true) {
+      digitalWrite(stepRPin, HIGH);
+      digitalWrite(stepLPin, HIGH);
+      delayMicroseconds(minDelay);
+      digitalWrite(stepRPin, LOW);
+      digitalWrite(stepLPin, LOW);
+      delayMicroseconds(minDelay);
+    }
+  }
+
+  initMPU();
+  initRTOS();
+  connectWiFi();
+  setupWebTuner();
+
+  xTaskCreatePinnedToCore(readMPUTask , "MPU"  , 4096, NULL, 3, NULL, 0);
+  xTaskCreatePinnedToCore(calcPIDTask , "PID"  , 4096, NULL, 2, &pidTaskHandle, 0);
+  xTaskCreatePinnedToCore(runMotorTask, "Motor", 4096, NULL, 1, NULL, 1);
+}
+
+void loop() {
+  webTunerServer.handleClient();
+
+  if (isMotorMaxSpeedOn) return;
+
+  static unsigned long lastSerialPrintTime = 0;
+  const unsigned long currentTime = millis();
+
+  if (currentTime - lastSerialPrintTime >= 100) {
+    lastSerialPrintTime = currentTime;
+    serialPrintStatus();
+  }
+}
+
+// ============================================================
+// MPU functions
+// ============================================================
+void initMPU() {
+  Wire.begin(sdaPin, sclPin);
+  Wire.setClock(400000); // Tăng I2C lên 400kHz đọc FIFO cực nhanh
+
+  mpu.initialize();
+  if (!mpu.testConnection()) {
+    serialPrint("1a. MPU6050 FAILED!");
+    return;
+  }
+  serialPrint("1a. MPU6050 OK");
+
+  devStatus = mpu.dmpInitialize();
+
+  // Offset từ IMU_Zero của bạn
+  mpu.setXAccelOffset(-2771);
+  mpu.setYAccelOffset(670);
+  mpu.setZAccelOffset(1190);
+  mpu.setXGyroOffset(163);
+  mpu.setYGyroOffset(-30);
+  mpu.setZGyroOffset(-17);
+
+  if (devStatus == 0) {
+    mpu.setDMPEnabled(true);
+    dmpReady = true;
+    mpu.resetFIFO();
+    serialPrint("1b. DMP OK");
+  } else {
+    serialPrint("1b. DMP init FAILED");
+  }
+}
+
+bool updateMPUReadings() {
+  if (!dmpReady) return false;
+
+  bool updated = false;
+  // Xả sạch FIFO để lấy gói dữ liệu mới nhất
+  while (mpu.dmpGetCurrentFIFOPacket(fifoBuffer)) {
+    updated = true;
+  }
+
+  if (!updated) return false;
+
+  mpu.dmpGetQuaternion(&q, fifoBuffer);
+  mpu.dmpGetGravity(&gravity, &q);
+  mpu.dmpGetYawPitchRoll(ypr, &q, &gravity);
+  
+  // ypr[2] là góc Roll (do đã xoay MPU 90 độ ngang)
+  debugRawPitch = ypr[2] * 180.0f / PI;
+
+  return true;
+}
+
+float readAngleXMPU() {
+  // Đọc góc trực tiếp từ DMP (Roll ypr[2]) không dùng bù trôi
+  return (ypr[2] * 180.0f / PI);
+}
+
+void readMPUTask(void *param) {
+  tickType taskPeriod   = pdMS_TO_TICKS(taskPeriodMilliseconds);
+  tickType lastWakeTime = xTaskGetTickCount();
+
+  while (true) {
+    if (updateMPUReadings()) {
+      sensorData latestSensorData;
+      latestSensorData.angleX = readAngleXMPU();
+      debugAngleX = latestSensorData.angleX;
+
+      if (xSemaphoreTake(sensorDataMutex, portMAX_DELAY) == pdTRUE) {
+        sharedSensorData = latestSensorData;
+        xSemaphoreGive(sensorDataMutex);
+      }
+
+      // Phát tín hiệu Notify cho PID Task tính toán ngay lập tức
+      if (pidTaskHandle != NULL) {
+        xTaskNotifyGive(pidTaskHandle);
+      }
+    }
+
+    vTaskDelayUntil(&lastWakeTime, taskPeriod);
+  }
+}
+
+
+// ============================================================
+// PID functions
+// ============================================================
+float calcPID(float dt, float angleX) {
+  if (dt <= 0.0f) return 0.0f;
+
+  // Lấy sai số trực tiếp, không roundf làm mất độ phân giải
+  const float error = pidSetpoint - angleX;
+  debugError = error;
+
+  // Tính Khâu D (Derivative) có lọc nhiễu Low-pass
+  const float rawDerivative = (error - pidPreviousDerivativeError) / dt;
+  pidFilteredDerivative += pidDerivativeFilterAlpha * (rawDerivative - pidFilteredDerivative);
+  pidPreviousDerivativeError = error;
+
+  // Tích lũy Khâu I (Integral) kèm Anti-Windup
+  const float proposedIntegral = pidIntegral + (error * dt);
+  
+  // Tính toán P, I, D terms
+  debugPTerm = pidKp * error;
+  debugITerm = pidKi * proposedIntegral;
+  debugDTerm = pidKd * pidFilteredDerivative;
+
+  const float unsaturatedOutput = debugPTerm + debugITerm + debugDTerm;
+
+  // Anti-windup cho khâu I
+  if (unsaturatedOutput <= pidOutputMaximum && unsaturatedOutput >= pidOutputMinimum) {
+    pidIntegral = constrain(proposedIntegral, -pidIntegralLimit, pidIntegralLimit);
+  }
+
+  return constrain(unsaturatedOutput, pidOutputMinimum, pidOutputMaximum);
+}
+
+int32 convertToStepRate(float controllerOutput) {
+  const float limitedOutput = constrain(
+    controllerOutput,
+    pidOutputMinimum,
+    pidOutputMaximum
+  );
+
+  if (fabsf(limitedOutput) < minimumMotorOutput)
+    return 0;
+
+  const float stepRate =
+    (limitedOutput / pidOutputMaximum) * maximumStepRate;
+
+  const int32 roundedStepRate = static_cast<int32>(lroundf(stepRate));
+  if (abs(roundedStepRate) < minimumEffectiveStepRate)
+    return roundedStepRate > 0
+      ? minimumEffectiveStepRate
+      : -minimumEffectiveStepRate;
+
+  return roundedStepRate;
+}
+
+void calcPIDTask(void *param) {
+  const float dt = pidTaskPeriodSeconds;
+  sensorData latestSensorData = {0.0f};
+
+  while (true) {
+    // Chờ tín hiệu Notify từ readMPUTask (Không dùng vTaskDelayUntil nữa)
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    if (xSemaphoreTake(sensorDataMutex, portMAX_DELAY) == pdTRUE) {
+      latestSensorData = sharedSensorData;
+      xSemaphoreGive(sensorDataMutex);
+    }
+
+    // Lấy Gyro Y trực tiếp từ MPU (rad/s -> deg/s) để làm D mượt tuyệt đối
+    int16_t gyro[3];
+    mpu.dmpGetGyro(gyro, fifoBuffer);
+    float gyroY_deg = gyro[1] / 131.0f; // Scale factor của MPU6050
+
+    // Tính PID
+    const float error = pidSetpoint - latestSensorData.angleX;
+    debugError = error;
+
+    // Tích lũy khâu I
+    pidIntegral = constrain(pidIntegral + (error * dt), -pidIntegralLimit, pidIntegralLimit);
+
+    debugPTerm = pidKp * error;
+    debugITerm = pidKi * pidIntegral;
+    debugDTerm = -pidKd * gyroY_deg; // D dùng Gyro trực tiếp, phản hồi tức thì!
+
+    float controllerOutput = debugPTerm + debugITerm + debugDTerm;
+    controllerOutput = constrain(controllerOutput, pidOutputMinimum, pidOutputMaximum);
+
+    // Ngắt motor an toàn nếu ngã quá 30 độ
+    if (fabsf(latestSensorData.angleX) > 30.0f) {
+      controllerOutput = 0.0f;
+      pidIntegral = 0.0f;
+    }
+
+    motorCommand latestMotorCommand;
+    latestMotorCommand.stepsPerSecond = convertToStepRate(controllerOutput);
+    debugStepRate = latestMotorCommand.stepsPerSecond;
+
+    if (xSemaphoreTake(motorCommandMutex, portMAX_DELAY) == pdTRUE) {
+      sharedMotorCommand = latestMotorCommand;
+      xSemaphoreGive(motorCommandMutex);
+    }
+  }
+}
+
+// ============================================================
+// Motor functions
+// ============================================================
+void initDriver() {
+  Serial.begin(baudRate);
+
+  pinMode(stepRPin,  OUTPUT);
+  pinMode(dirRPin,   OUTPUT);
+  pinMode(stepLPin,  OUTPUT);
+  pinMode(dirLPin,   OUTPUT);
+
+  motorTimer = timerBegin(0, 80, true);
+  timerAttachInterrupt(motorTimer, &onMotorTimer, true);
+  timerAlarmWrite(motorTimer, 1000, true);
+
+  pinMode(ms1RPin, OUTPUT);
+  pinMode(ms2RPin, OUTPUT);
+  pinMode(ms3RPin, OUTPUT);
+  pinMode(ms1LPin, OUTPUT);
+  pinMode(ms2LPin, OUTPUT);
+  pinMode(ms3LPin, OUTPUT);
+
+  calcStepsMicrosteppingMode();
+
+  serialPrint("1. Driver OK");
+}
+
+void setMicrostepBoth(bool ms1, bool ms2, bool ms3) {
+  digitalWrite(ms1RPin, ms1);
+  digitalWrite(ms2RPin, ms2);
+  digitalWrite(ms3RPin, ms3);
+  digitalWrite(ms1LPin, ms1);
+  digitalWrite(ms2LPin, ms2);
+  digitalWrite(ms3LPin, ms3);
+}
+
+void setDriverForward() {
+  digitalWrite(dirRPin, LOW);
+  digitalWrite(dirLPin, HIGH);
+}
+
+void setDriverBackward() {
+  digitalWrite(dirRPin, HIGH);
+  digitalWrite(dirLPin, LOW);
+}
+
+void calcStepsMicrosteppingMode() {
+  switch (microSteppingMode) {
+    case 1:
+      stepsPerRevolution = 200;
+      setMicrostepBoth(LOW, LOW, LOW);
+      break;
+    case 2:
+      stepsPerRevolution = 400;
+      setMicrostepBoth(HIGH, LOW, LOW);
+      break;
+    case 4:
+      stepsPerRevolution = 800;
+      setMicrostepBoth(LOW, HIGH, LOW);
+      break;
+    case 8:
+      stepsPerRevolution = 1600;
+      setMicrostepBoth(HIGH, HIGH, LOW);
+      break;
+    case 16:
+      stepsPerRevolution = 3200;
+      setMicrostepBoth(HIGH, HIGH, HIGH);
+      break;
+  }
+  return;
+}
+
+void IRAM_ATTR onMotorTimer() {
+  motorStepOutputHigh = !motorStepOutputHigh;
+  if (motorStepOutputHigh) {
+    GPIO.out_w1ts = stepPinMaskLow;
+    GPIO.out1_w1ts.val = stepPinMaskHigh;
+  } else {
+    GPIO.out_w1tc = stepPinMaskLow;
+    GPIO.out1_w1tc.val = stepPinMaskHigh;
+  }
+}
+
+void runMotorTask(void *parameter) {
+  motorCommand latestMotorCommand = {0};
+  const tickType taskPeriod = pdMS_TO_TICKS(taskPeriodMilliseconds);
+  tickType lastWakeTime = xTaskGetTickCount();
+  uint32 lastRampUpdateMs = 0;
+
+  while (true) {
+    if (xSemaphoreTake(motorCommandMutex, portMAX_DELAY) == pdTRUE) {
+      latestMotorCommand = sharedMotorCommand;
+      xSemaphoreGive(motorCommandMutex);
+    }
+
+    const float targetStepRate =
+      static_cast<float>(latestMotorCommand.stepsPerSecond);
+    const uint32 nowMs = millis();
+    const float dtSec = (lastRampUpdateMs == 0)
+      ? pidTaskPeriodSeconds
+      : (nowMs - lastRampUpdateMs) / 1000.0f;
+    lastRampUpdateMs = nowMs;
+
+    const float maxDelta = motorMaxAccel * dtSec;
+    if (currentStepRate < targetStepRate) {
+      currentStepRate = min(currentStepRate + maxDelta, targetStepRate);
+    } else if (currentStepRate > targetStepRate) {
+      currentStepRate = max(currentStepRate - maxDelta, targetStepRate);
+    }
+
+    if (fabsf(currentStepRate) < 1.0f) {
+      timerAlarmDisable(motorTimer);
+      motorStepOutputHigh = false;
+      GPIO.out_w1tc = stepPinMaskLow;
+      GPIO.out1_w1tc.val = stepPinMaskHigh;
+      debugStepRate = 0;
+      debugHalfPeriodUs = 0;
+      debugRPM = 0.0f;
+      vTaskDelayUntil(&lastWakeTime, taskPeriod);
+      continue;
+    }
+
+    if (currentStepRate > 0)
+      setDriverForward();
+    else
+      setDriverBackward();
+
+    const uint32 halfPeriodUs = max(
+      1UL,
+      1000000UL /
+        (2UL * static_cast<uint32>(fabsf(currentStepRate)))
+    );
+    motorStepOutputHigh = false;
+    GPIO.out_w1tc = stepPinMaskLow;
+    GPIO.out1_w1tc.val = stepPinMaskHigh;
+
+    debugStepRate = static_cast<int32>(lroundf(currentStepRate));
+    debugHalfPeriodUs = halfPeriodUs;
+    debugRPM = (fabsf(currentStepRate) * 60.0f) /
+      static_cast<float>(stepsPerRevolution);
+    timerAlarmWrite(motorTimer, halfPeriodUs, true);
+    timerAlarmEnable(motorTimer);
+
+    vTaskDelayUntil(&lastWakeTime, taskPeriod);
+  }
+}
+
+// ============================================================
+// Serial / RTOS helpers
+// ============================================================
+void serialPrint(const char* MESSAGE) {
+  if (isSerialDebugOn)
+    Serial.println(MESSAGE);
+  else
+    return;
+}
+
+void serialPrintStatus() {
+  if (!isSerialDebugOn)
+    return;
+
+  Serial.printf(
+    "Angle: %+7.2f (raw pitch: %+7.2f offset: %+7.2f) | Error: %+7.2f | PID (P: %+7.2f I: %+7.2f D: %+7.2f) | Us: %4lu | Speed: %+7ld pulse/s | RPM: %+7.2f\n",
+    static_cast<double>(debugAngleX),
+    static_cast<double>(debugRawPitch),
+    static_cast<double>(debugPitchOffset),
+    static_cast<double>(debugError),
+    static_cast<double>(debugPTerm),
+    static_cast<double>(debugITerm),
+    static_cast<double>(debugDTerm),
+    static_cast<unsigned long>(debugHalfPeriodUs),
+    static_cast<long>(debugStepRate),
+    static_cast<double>(debugRPM)
+  );
+}
+
+void initRTOS() {
+  sensorDataMutex = xSemaphoreCreateMutex();
+  motorCommandMutex = xSemaphoreCreateMutex();
+}
+
+// ============================================================
+// Web Tuner (WiFi + HTTP)
+// Endpoints:
+//   GET  /           -> the WebTuner control page itself
+//   GET  /pid        -> {"p":..,"i":..,"d":..}   current live gains
+//   POST /pid?p=&i=&d=  -> updates the gains from the sliders
+//   POST /resetMpu    -> queues a drift recalibration
+// The page is served straight from this sketch (PROGMEM), so it's
+// same-origin with the API calls it makes. Just open
+// http://<esp32-ip>/ in a browser on the same network — no separate
+// file needed.
+// ============================================================
+static const char WEBTUNER_HTML[] PROGMEM = R"HTMLPAGE(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WebTuner</title>
+<style>
+  :root {
+    --bg:        #12151a;
+    --panel:     #171b22;
+    --line:      #262b34;
+    --text:      #e7e9ec;
+    --muted:     #838d9c;
+    --pid:       #e0532b;
+    --reset:     #3fae74;
+    --upload:    #3c86c9;
+    --current:   #8f7bf2;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 32px 16px;
+  }
+  .frame {
+    width: 100%;
+    max-width: 780px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--panel);
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--line);
+  }
+  .topbar h1 {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 0;
+    margin-right: auto;
+    letter-spacing: 0.2px;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .dot.ok  { background: var(--reset); }
+  .dot.bad { background: var(--pid); }
+  .status-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .cols {
+    display: grid;
+    grid-template-columns: 1.3fr 1fr 1fr;
+  }
+  .col {
+    padding: 20px;
+    border-right: 1px solid var(--line);
+  }
+  .col:last-child { border-right: none; }
+  .col h2 {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    margin: 0 0 16px 0;
+    letter-spacing: 0.3px;
+  }
+  .gain { margin-bottom: 18px; }
+  .gain:last-child { margin-bottom: 0; }
+  .gain-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 6px;
+  }
+  .gain-head label {
+    font-size: 13px;
+    color: var(--text);
+    font-weight: 600;
+  }
+  .gain-head span {
+    font-family: var(--mono);
+    font-size: 14px;
+    color: var(--pid);
+  }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--pid);
+    height: 4px;
+  }
+  .actions {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  button {
+    border: none;
+    border-radius: 6px;
+    padding: 11px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    font-family: var(--sans);
+    cursor: pointer;
+    color: #0d0f12;
+    transition: opacity 0.15s;
+  }
+  button:disabled { opacity: 0.6; cursor: default; }
+  button:not(:disabled):hover { opacity: 0.88; }
+  #resetBtn  { background: var(--reset); }
+  #uploadBtn { background: var(--upload); }
+  .actions p {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.5;
+    margin: 4px 0 0 0;
+  }
+  .current-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .current-row:last-of-type { border-bottom: none; }
+  .current-row .k { font-size: 13px; color: var(--muted); }
+  .current-row .v { font-family: var(--mono); font-size: 15px; color: var(--current); }
+  .updated {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 12px;
+    font-family: var(--mono);
+  }
+  @media (max-width: 620px) {
+    .cols { grid-template-columns: 1fr; }
+    .col { border-right: none; border-bottom: 1px solid var(--line); }
+    .col:last-child { border-bottom: none; }
+  }
+</style>
+</head>
+<body>
+
+<div class="frame">
+  <div class="topbar">
+    <h1>WebTuner</h1>
+    <div class="status-row"><span class="dot" id="dot"></span><span id="statusText">Connecting…</span></div>
+  </div>
+
+  <div class="cols">
+    <div class="col">
+      <h2>PID gains</h2>
+
+      <div class="gain">
+        <div class="gain-head"><label>P</label><span id="pVal">0.00</span></div>
+        <input type="range" id="pRange" min="0" max="1000" step="1" value="16">
+      </div>
+
+      <div class="gain">
+        <div class="gain-head"><label>I</label><span id="iVal">0.00</span></div>
+        <input type="range" id="iRange" min="0" max="1000" step="1" value="150">
+      </div>
+
+      <div class="gain">
+        <div class="gain-head"><label>D</label><span id="dVal">0.000</span></div>
+        <input type="range" id="dRange" min="0" max="1000" step="1" value="30">
+      </div>
+    </div>
+
+    <div class="col">
+      <h2>Actions</h2>
+      <div class="actions">
+        <button id="resetBtn">Reset MPU</button>
+        <button id="uploadBtn">Upload</button>
+        <p>Reset re-runs drift calibration on the ESP32 — use it if the setpoint looks off. Upload sends the three slider values above to the board.</p>
+      </div>
+    </div>
+
+    <div class="col">
+      <h2>Current (on ESP32)</h2>
+      <div class="current-row"><span class="k">P</span><span class="v" id="curP">—</span></div>
+      <div class="current-row"><span class="k">I</span><span class="v" id="curI">—</span></div>
+      <div class="current-row"><span class="k">D</span><span class="v" id="curD">—</span></div>
+      <div class="updated" id="curUpdated">Waiting for device…</div>
+    </div>
+  </div>
+</div>
+
+<script>
+  const SCALE = { p: 0.03, i: 0.02, d: 0.001 };
+  const DECIMALS = { p: 2, i: 2, d: 3 };
+
+  const el = (id) => document.getElementById(id);
+  const dot = el('dot');
+  const statusText = el('statusText');
+  const ranges = { p: el('pRange'), i: el('iRange'), d: el('dRange') };
+  const vals   = { p: el('pVal'),   i: el('iVal'),   d: el('dVal') };
+  const curEls = { p: el('curP'),   i: el('curI'),   d: el('curD') };
+  const curUpdated = el('curUpdated');
+  const resetBtn = el('resetBtn');
+  const uploadBtn = el('uploadBtn');
+
+  function gainValue(key) {
+    return Number(ranges[key].value) * SCALE[key];
+  }
+
+  function refreshLabels() {
+    Object.keys(ranges).forEach((key) => {
+      vals[key].textContent = gainValue(key).toFixed(DECIMALS[key]);
+    });
+  }
+  Object.values(ranges).forEach((r) => r.addEventListener('input', refreshLabels));
+  refreshLabels();
+
+  function setStatus(ok) {
+    dot.className = 'dot ' + (ok ? 'ok' : 'bad');
+    statusText.textContent = ok ? 'Connected' : 'Not reachable';
+  }
+
+  async function fetchCurrent() {
+    try {
+      const res = await fetch('/pid', { method: 'GET' });
+      if (!res.ok) throw new Error(String(res.status));
+      const data = await res.json();
+      curEls.p.textContent = Number(data.p).toFixed(DECIMALS.p);
+      curEls.i.textContent = Number(data.i).toFixed(DECIMALS.i);
+      curEls.d.textContent = Number(data.d).toFixed(DECIMALS.d);
+      curUpdated.textContent = 'Updated ' + new Date().toLocaleTimeString();
+      setStatus(true);
+    } catch (err) {
+      setStatus(false);
+    }
+  }
+
+  uploadBtn.addEventListener('click', async () => {
+    const original = uploadBtn.textContent;
+    uploadBtn.disabled = true;
+    uploadBtn.textContent = 'Uploading…';
+    const p = gainValue('p'), i = gainValue('i'), d = gainValue('d');
+    try {
+      const res = await fetch(`/pid?p=${p}&i=${i}&d=${d}`, { method: 'POST' });
+      if (!res.ok) throw new Error(String(res.status));
+      uploadBtn.textContent = 'Uploaded';
+      await fetchCurrent();
+    } catch (err) {
+      uploadBtn.textContent = 'Failed';
+      setStatus(false);
+    } finally {
+      setTimeout(() => { uploadBtn.disabled = false; uploadBtn.textContent = original; }, 1200);
+    }
+  });
+
+  resetBtn.addEventListener('click', async () => {
+    const original = resetBtn.textContent;
+    resetBtn.disabled = true;
+    resetBtn.textContent = 'Resetting…';
+    try {
+      const res = await fetch('/resetMpu', { method: 'POST' });
+      if (!res.ok) throw new Error(String(res.status));
+      resetBtn.textContent = 'Sent';
+    } catch (err) {
+      resetBtn.textContent = 'Failed';
+      setStatus(false);
+    } finally {
+      setTimeout(() => { resetBtn.disabled = false; resetBtn.textContent = original; }, 1200);
+    }
+  });
+
+  fetchCurrent();
+  setInterval(fetchCurrent, 3000);
+</script>
+
+</body>
+</html>
+)HTMLPAGE";
+
+void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(wifiSsid, wifiPassword);
+  serialPrint("Connecting to WiFi...");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(250);
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.print("WebTuner ready at: http://");
+  Serial.println(WiFi.localIP());
+}
+
+void sendCorsJson(int statusCode, const String& body) {
+  webTunerServer.sendHeader("Access-Control-Allow-Origin", "*");
+  webTunerServer.send(statusCode, "application/json", body);
+}
+
+void handleRoot() {
+  // Thêm các dòng header này để cấm trình duyệt lưu cache trang web
+  webTunerServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  webTunerServer.sendHeader("Pragma", "no-cache");
+  webTunerServer.sendHeader("Expires", "-1");
+
+  webTunerServer.send_P(200, "text/html", WEBTUNER_HTML);
+}
+
+void handleGetPid() {
+  String json = "{\"p\":" + String(pidKp, 3) +
+                ",\"i\":" + String(pidKi, 3) +
+                ",\"d\":" + String(pidKd, 3) + "}";
+  sendCorsJson(200, json);
+}
+
+void handleSetPid() {
+  if (webTunerServer.hasArg("p")) pidKp = webTunerServer.arg("p").toFloat();
+  if (webTunerServer.hasArg("i")) pidKi = webTunerServer.arg("i").toFloat();
+  if (webTunerServer.hasArg("d")) pidKd = webTunerServer.arg("d").toFloat();
+  serialPrint("WebTuner: PID gains updated");
+  sendCorsJson(200, "{\"status\":\"ok\"}");
+}
+
+void handleResetMpu() {
+  mpuResetRequested = true;
+  serialPrint("WebTuner: MPU reset requested");
+  sendCorsJson(200, "{\"status\":\"queued\"}");
+}
+
+void setupWebTuner() {
+  webTunerServer.on("/", HTTP_GET, handleRoot);
+  webTunerServer.on("/pid", HTTP_GET, handleGetPid);
+  webTunerServer.on("/pid", HTTP_POST, handleSetPid);
+  webTunerServer.on("/resetMpu", HTTP_POST, handleResetMpu);
+  webTunerServer.begin();
+}
